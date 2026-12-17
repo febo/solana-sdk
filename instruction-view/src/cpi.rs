@@ -664,6 +664,47 @@ pub unsafe fn invoke_signed_unchecked(
 /// Maximum size that can be set using [`set_return_data`].
 pub const MAX_RETURN_DATA: usize = 1024;
 
+/// Inline storage for CPI return data.
+pub type InlineBuffer = [MaybeUninit<u8>; MAX_RETURN_DATA];
+
+/// Heap storage for CPI return data.
+#[cfg(feature = "slice-cpi")]
+pub type BoxedBuffer = Box<[MaybeUninit<u8>]>;
+
+// This module is used to seal the `ReturnDataBuffer` trait so that it can only
+//  be implemented by the types defined in this crate.
+mod return_data_buffer {
+    pub trait Sealed {}
+
+    impl Sealed for super::InlineBuffer {}
+
+    #[cfg(feature = "slice-cpi")]
+    impl Sealed for super::BoxedBuffer {}
+}
+
+/// Define the storage for CPI return data.
+pub trait ReturnDataBuffer:
+    return_data_buffer::Sealed + AsRef<[MaybeUninit<u8>]> + AsMut<[MaybeUninit<u8>]>
+{
+    /// Creates storage for [`MAX_RETURN_DATA`] bytes.
+    fn uninit() -> Self;
+}
+
+impl ReturnDataBuffer for InlineBuffer {
+    #[inline(always)]
+    fn uninit() -> Self {
+        [MaybeUninit::uninit(); MAX_RETURN_DATA]
+    }
+}
+
+#[cfg(feature = "slice-cpi")]
+impl ReturnDataBuffer for BoxedBuffer {
+    #[inline(always)]
+    fn uninit() -> Self {
+        Box::<[u8]>::new_uninit_slice(MAX_RETURN_DATA)
+    }
+}
+
 /// Set the running program's return data.
 ///
 /// Return data is a dedicated per-transaction buffer for data passed
@@ -683,6 +724,35 @@ pub fn set_return_data(data: &[u8]) {
 }
 
 /// Get the return data from an invoked program.
+///
+/// Use `get_return_data::<InlineBuffer>()` for inline storage or
+/// `get_return_data::<BoxedBuffer>()` for heap storage.
+///
+/// This function uses [`fill_return_data`] to fill the allocated buffer with the
+/// return data and returns a [`ReturnData`] struct containing the program ID of
+/// the program that set the return data.
+#[inline]
+pub fn get_return_data<Buffer: ReturnDataBuffer>() -> Option<ReturnData<Buffer>> {
+    #[cfg(any(target_os = "solana", target_arch = "bpf"))]
+    {
+        let mut buffer = Buffer::uninit();
+
+        let ReturnData {
+            program_id, size, ..
+        } = fill_return_data(buffer.as_mut())?;
+
+        Some(ReturnData {
+            program_id,
+            data: buffer,
+            size,
+        })
+    }
+
+    #[cfg(not(any(target_os = "solana", target_arch = "bpf")))]
+    core::hint::black_box(None)
+}
+
+/// Write the return data from an invoked program into a buffer.
 ///
 /// For every transaction there is a single buffer with maximum length
 /// [`MAX_RETURN_DATA`], paired with an [`Address`] representing the program ID of
@@ -712,17 +782,26 @@ pub fn set_return_data(data: &[u8]) {
 ///
 /// [rdp]: https://docs.anza.xyz/proposals/return-data
 #[inline]
-pub fn get_return_data() -> Option<ReturnData> {
+pub fn fill_return_data(
+    buffer: &mut [MaybeUninit<u8>],
+) -> Option<ReturnData<&mut [MaybeUninit<u8>]>> {
     #[cfg(any(target_os = "solana", target_arch = "bpf"))]
     {
-        const UNINIT_BYTE: MaybeUninit<u8> = MaybeUninit::<u8>::uninit();
-        let mut data = [UNINIT_BYTE; MAX_RETURN_DATA];
+        let mut buffer = buffer;
+
+        let bytes = buffer.as_mut();
+        let buffer_len = bytes.len();
+
+        if buffer_len == 0 {
+            return None;
+        }
+
         let mut program_id = MaybeUninit::<Address>::uninit();
 
         let size = unsafe {
             sol_get_return_data(
-                data.as_mut_ptr() as *mut u8,
-                data.len() as u64,
+                bytes.as_mut_ptr() as *mut u8,
+                buffer_len as u64,
                 program_id.as_mut_ptr() as *mut _ as *mut u8,
             )
         };
@@ -731,31 +810,36 @@ pub fn get_return_data() -> Option<ReturnData> {
             None
         } else {
             Some(ReturnData {
+                // SAFETY: With a nonempty buffer and nonzero return length,
+                // the syscall writes the program ID.
                 program_id: unsafe { program_id.assume_init() },
-                data,
-                size: core::cmp::min(size as usize, MAX_RETURN_DATA),
+                size: core::cmp::min(size as usize, buffer_len),
+                data: buffer,
             })
         }
     }
 
     #[cfg(not(any(target_os = "solana", target_arch = "bpf")))]
-    core::hint::black_box(None)
+    {
+        let _ = buffer;
+        core::hint::black_box(None)
+    }
 }
 
 /// Struct to hold the return data from an invoked program.
 #[derive(Debug)]
-pub struct ReturnData {
+pub struct ReturnData<Buffer: AsRef<[MaybeUninit<u8>]> = InlineBuffer> {
     /// Program that most recently set the return data.
     program_id: Address,
 
     /// Return data set by the program.
-    data: [MaybeUninit<u8>; MAX_RETURN_DATA],
+    data: Buffer,
 
     /// Length of the return data.
     size: usize,
 }
 
-impl ReturnData {
+impl<Buffer: AsRef<[MaybeUninit<u8>]>> ReturnData<Buffer> {
     /// Returns the program that most recently set the return data.
     pub fn program_id(&self) -> &Address {
         &self.program_id
@@ -763,7 +847,8 @@ impl ReturnData {
 
     /// Return the data set by the program.
     pub fn as_slice(&self) -> &[u8] {
-        unsafe { from_raw_parts(self.data.as_ptr() as _, self.size) }
+        // SAFETY: The syscall initialized the first `size` bytes of the buffer.
+        unsafe { from_raw_parts(self.data.as_ref().as_ptr() as _, self.size) }
     }
 }
 
